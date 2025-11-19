@@ -337,4 +337,259 @@ def lambdasum_term_modificado(t, t0, Tp, Te, E0_1_eV, E0_2_eV,
     P3 = phase_gm_nd_mod(t, omega_f, gamma_f, omega_j, kappa_j, E0_1_eV, E0_2_eV)
     G3 = G_gm_nd_mod(Tp, E0_1_eV, E0_2_eV, omega_j, kappa_j)
     Psi3 = Psi_1p_gm_mod(t, t0, Tp, Te, E0_1_eV, E0_2_eV, omega_j, kappa_j, t_LNp, tau)
-    term3 = P3 * G3 *
+    term3 = P3 * G3 * Psi3
+
+    return pref * (term1 + term2 + term3)
+
+
+# --- Modified Sum Function ---
+def Lambda_e_alpha_modificado(t, t0, Tp, Te, E0_1_eV, E0_2_eV,
+                              final_state_params,   # Dictionary {'omega_f': ..., 'gamma_f': ...}
+                              intermediate_states_list,  # List of dicts from __main__
+                              t_LNp, tau):
+    """Sum over the master list of intermediate states."""
+
+    s_12 = mp.mpc(0)
+    s_21 = mp.mpc(0)
+
+    omega_f = final_state_params['omega_f']
+    gamma_f = final_state_params['gamma_f']
+
+    for state_j in intermediate_states_list:
+        # Extract pre-computed data for state j
+        omega_j = state_j['Ej_rad_s']
+        kappa_j = state_j['kappa_j']
+        Dj_SI   = state_j['Dj_SI']
+
+        # Avoid self-transition j->j (if omega_j equals omega_f)
+        # Compare with a small tolerance due to finite precision
+        if mp.fabs(omega_j - omega_f) < 1e-10 * omega_f:
+             continue
+
+        # Normal
+        s_12 += lambdasum_term_modificado(t, t0, Tp, Te, E0_1_eV, E0_2_eV,
+                                          omega_f, gamma_f,
+                                          omega_j, kappa_j, Dj_SI,
+                                          t_LNp, tau)
+        # Exchanged
+        s_21 += lambdasum_term_modificado(t, t0, Tp, Te, E0_2_eV, E0_1_eV,  # E1 <-> E2
+                                          omega_f, gamma_f,
+                                          omega_j, kappa_j, Dj_SI,
+                                          t_LNp, tau)
+
+    return s_12 + s_21
+
+
+# --- Amplitude and Probability (Slightly Modified) ---
+def A_alpha_nd_modificado(t, t0, Tp, Te, E0_1_eV, E0_2_eV,
+                          final_state_params, intermediate_states_list,
+                          t_LNp, tau, A_q):
+    w1 = omega_k(1, E0_1_eV, E0_2_eV); w2 = omega_k(2, E0_1_eV, E0_2_eV)
+    n = mp.mpf(1)  # Refractive index
+    pref_num = -(mp.power(2 * mp.pi, 1.25)) * mp.mpc(0, 1) * mp.sqrt(w1 * w2)
+    pref_den = 8 * mp.pi * mp.mpf(hbar) * mp.mpf(eps0) * n * mp.mpf(cl) * mp.mpf(A_q)
+
+    # Convert Tp, Te to mpf and to seconds
+    Tp_s = mp.mpf(Tp) * 1e-15
+    Te_s = mp.mpf(Te) * 1e-15
+
+    if Te_s == 0: return mp.mpc(0)
+    # We use mp.sqrt
+    pref_gate = mp.sqrt(Tp_s / Te_s)
+
+    prefactor = (pref_num / pref_den) * pref_gate
+
+    # Call the modified version of Lambda
+    Lambda = Lambda_e_alpha_modificado(t, t0, Tp, Te, E0_1_eV, E0_2_eV,
+                                       final_state_params, intermediate_states_list,
+                                       t_LNp, tau)
+    return prefactor * Lambda
+
+def p_alpha_nd_modificado(t, t0, Tp, Te, E0_1_eV, E0_2_eV,
+                          final_state_params, intermediate_states_list,
+                          t_LNp, tau, A_q):
+    # Call the modified version of A_alpha
+    a1 = A_alpha_nd_modificado(t, t0, Tp, Te, E0_1_eV, E0_2_eV,
+                               final_state_params, intermediate_states_list,
+                               t_LNp, tau, A_q)
+    # mp.conj for complex conjugate
+    result = a1 * mp.conj(a1)
+    # Return standard float for plotting
+    return float(result.real)  # Probability must be real
+
+
+# =========================================================================
+# ================== INTEGRATION AND EXECUTION BRIDGE =====================
+# =========================================================================
+if __name__ == "__main__":
+
+    print("Starting integration...")
+    start_time = time.time()
+
+    # --- 1. Define Model Structure ---
+    N_levels_X = 13  # Intermediate states in X band (v=0..12)
+    N_levels_A = 13  # Intermediate/final states in A band (v=0..12)
+    N = N_levels_X   # Used by some Script 1 functions
+
+    v_i = 0  # Initial state is |X, v=0>
+    v_f = 5  # Target final state is |A, v=0>
+
+    # --- 2. Pre-compute Physical Data (using Script 1) ---
+    print("Precomputing OH energies...")
+    energies_X_eV = np.array([omegalnu(0, i) for i in range(N_levels_X)])
+    energies_A_eV = np.array([omegalnu(2, i) for i in range(N_levels_A)])
+
+    # --- 3. Build Detailed Master List ---
+    intermediate_states_list = []
+    print(f"Building {N_levels_X + N_levels_A} intermediate states...")
+
+    # LOOP 1: Add all X states (Path X->X->A)
+    print("Computing dipoles: Path 1 (X->X->A)...")
+    dip_jobs_r1 = [(v_f, v_j_X, v_j_X, v_i, 0) for v_j_X in range(N_levels_X)]
+    def calculate_dip_r1(args):
+        vf, vjx, vjx2, vi, l0 = args
+        d_fj = dip_A_to_X(vf, vjx)
+        d_ji = dip_Vib(vjx2, vi, l0)
+        return d_fj * d_ji
+    with Pool(10) as p:
+        Dj_rel_r1 = p.map(calculate_dip_r1, dip_jobs_r1)
+
+    for v_j_X in range(N_levels_X):
+        Ej_eV = energies_X_eV[v_j_X]
+        kappa_j = 1.0 / 1e-12  # Fast decay for X
+        intermediate_states_list.append({
+            "energia_eV": Ej_eV,
+            "Dj_rel": Dj_rel_r1[v_j_X],
+            "kappa_j": kappa_j,
+            "path": f"X({v_j_X})"
+        })
+
+    # LOOP 2: Add all A states (Path X->A->A)
+    print("Computing dipoles: Path 2 (X->A->A)...")
+    dip_jobs_r2 = [(v_f, v_j_A, 2, v_j_A, v_i) for v_j_A in range(N_levels_A)]
+    def calculate_dip_r2(args):
+        vf, vja, l2, vja2, vi = args
+        d_fj = dip_Vib(vf, vja, l2)
+        d_ji = dip_A_to_X(vja2, vi)
+        return d_fj * d_ji
+    with Pool(10) as p:
+        Dj_rel_r2 = p.map(calculate_dip_r2, dip_jobs_r2)
+
+    for v_j_A in range(N_levels_A):
+        Ej_eV = energies_A_eV[v_j_A]
+        kappa_j = 1.0 / 700e-9  # Slow decay for A
+        intermediate_states_list.append({
+            "energia_eV": Ej_eV,
+            "Dj_rel": Dj_rel_r2[v_j_A],
+            "kappa_j": kappa_j,
+            "path": f"A({v_j_A})"
+        })
+
+    # --- 4. Normalize and Convert to SI ---
+    # We use (1 Debye)^2 as typical scale
+    Dj_SI_typical = (3.33e-30)**2
+    # Find maximum absolute Dj_rel for normalization
+    max_abs_Dj_rel = max(abs(s["Dj_rel"]) for s in intermediate_states_list) if intermediate_states_list else 1.0
+    if max_abs_Dj_rel == 0: max_abs_Dj_rel = 1.0  # Avoid division by zero
+
+    print(f"Maximum |Dj_rel| found: {max_abs_Dj_rel:.2e}")
+
+    for state in intermediate_states_list:
+        # Normalize and scale
+        Dj_norm = state["Dj_rel"] / max_abs_Dj_rel
+        state["Dj_SI"] = Dj_norm * Dj_SI_typical
+        # Convert energy to rad/s (using mpf)
+        state['Ej_rad_s'] = omega_from_eV(state['energia_eV'])
+        # Convert kappa to mpf
+        state['kappa_j'] = mp.mpf(state['kappa_j'])
+
+    print("Intermediate states built, normalized, and converted to SI.")
+    # Print some states for checking
+    # print("Example intermediate states:")
+    # for i in [0, 1, N_levels_X, N_levels_X+1]:
+    #     if i < len(intermediate_states_list):
+    #         print(intermediate_states_list[i])
+
+
+    # --- 5. Define Target and Pulse Parameters ---
+    alpha_final_idx = v_f  # Index within energies_A_eV
+    omega_f_final = omega_from_eV(energies_A_eV[alpha_final_idx])
+    gamma_f_final = mp.mpf(1.0 / 700e-9)  # Final-state decay (mpf)
+    final_params = {'omega_f': omega_f_final, 'gamma_f': gamma_f_final}
+
+    # Initial-state energy (mpf)
+    E_inicial_eV = mp.mpf(energies_X_eV[v_i])
+    E_pump_total_eV = mp.mpf(energies_A_eV[alpha_final_idx]) - E_inicial_eV
+
+    print(f"Target: |A, v={v_f}>")
+    print(f"Total Pump Energy (Ef - Ei): {float(E_pump_total_eV):.4f} eV")
+
+    t = 2000.0       # fs (Final evaluation time) - We use standard float here
+    t0 = -1000.0     # fs (Pulse center)
+    Tp = 100.0       # fs (Pulse duration)
+    Te = 10.0        # fs (Entanglement time)
+    tau = 0.0        # fs (Photon 1 delay)
+    t_LNp = 0.0      # fs (Photon 2 delay)
+    A_q = 1e-6       # m² (Quantization area)
+
+    # --- 6. Non-degeneracy Scan ---
+    asimetria_eV = np.linspace(-2.0, 2.0, 251)  # Numpy scan
+    # Convert to mpf for calculations
+    E1_array_mp = [(E_pump_total_eV / 2.0) + mp.mpf(a) for a in asimetria_eV]
+    E2_array_mp = [(E_pump_total_eV / 2.0) - mp.mpf(a) for a in asimetria_eV]
+
+    prob_array = []
+    print("Starting non-degeneracy scan...")
+
+    calculation_start_time = time.time()
+    for E1, E2 in zip(E1_array_mp, E2_array_mp):
+        # Ensure time parameters are standard floats for the functions
+        prob = p_alpha_nd_modificado(
+            t=float(t), t0=float(t0), Tp=float(Tp), Te=float(Te),
+            E0_1_eV=E1, E0_2_eV=E2,
+            final_state_params=final_params,
+            intermediate_states_list=intermediate_states_list,
+            t_LNp=float(t_LNp), tau=float(tau), A_q=float(A_q)
+        )
+        prob_array.append(prob)  # Already returns float
+
+    print("Non-degeneracy scan completed.")
+    calculation_time = time.time() - calculation_start_time
+    total_time = time.time() - start_time
+    print(f"Non-degeneracy scan computation time: {calculation_time:.2f} s")
+    print(f"Total time: {total_time:.2f} s")
+
+    # --- 7. Plot ---
+    # Convert E1_array_mp to numpy for plotting
+    E1_plot = np.array([float(e) for e in E1_array_mp])
+    # Get the first and last elements from the list individually
+    first_E2 = E2_array_mp[0]
+    last_E2 = E2_array_mp[-1]
+    # Now create the NumPy array with these two elements, converting them to float
+    E2_plot_lims = np.array([float(first_E2), float(last_E2)])
+
+    plt.figure()
+    plt.plot(E1_plot, prob_array)
+
+    # Check if there are positive values before using log scale
+    prob_array_np = np.array(prob_array)
+    if np.any(prob_array_np > 0):
+        plt.yscale('log')
+        # Adjust limits if needed for log scale
+        min_prob = np.min(prob_array_np[prob_array_np > 0])
+        max_prob = np.max(prob_array_np)
+        if max_prob > min_prob:  # Avoid error if all values are equal
+             plt.ylim(min_prob * 0.1, max_prob * 10)
+    else:
+        print("Warning: There are no positive probability values to plot on a log scale.")
+        # We can use linear scale or leave as is
+        # plt.yscale('linear')
+
+    plt.xlabel(r'Photon 1 energy, $E_1$ (eV)')
+    plt.ylabel(r'Excitation probability $P_f$')
+    plt.title(f'Probability vs Non-degeneracy (for $|A, v={v_f}\rangle$)')
+    ax2 = plt.gca().twiny()
+    ax2.set_xlabel(r'Photon 2 energy, $E_2$ (eV)')
+    ax2.set_xlim(E2_plot_lims[0], E2_plot_lims[1])  # Use computed limits
+    plt.grid(True, which="both", ls="--", alpha=0.5)
+    plt.show()
